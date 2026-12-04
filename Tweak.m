@@ -1,4 +1,4 @@
-// NoUnsupported v0.3.4 - SpringBoard only. Author: Zidane Adam.
+// NoUnsupported v0.3.5 - SpringBoard only. Author: Zidane Adam.
 //
 // 1) Patches SBUIController so SpringBoard never reports an unsupported / charge-incapable
 //    charging accessory (same idea as the old SupportTheUnsupported).
@@ -15,6 +15,10 @@
 // 5) v0.3.4: the charge check now waits 6 s and needs a stable link (v0.3.3 buzzed at 2.5 s and the
 //    link then dropped 2 s later). ONE buzz = stable charging. TWO quick buzzes = the cable dropped
 //    within 8 s of plugging in (a "bounce") -> plug again. Every bounce is written to the log.
+//
+// 6) v0.3.5: the v0.3.4 log showed silent failures: the cable touched the port and the adapter
+//    became "usb host" (100 mA, ExternalConnected=0), but the battery state never changed, so no
+//    buzz and no log line. Now that case is logged as WEAK LINK and gives the two-buzz warning.
 //
 // Honest limit: this tweak changes what SpringBoard thinks and shows. It cannot fix a dirty or worn
 // Lightning port, a cable whose plug does not seat well, or a charge-limiter that pauses charging.
@@ -226,6 +230,7 @@ static void LogPower(NSString *tag) {
 
 static dispatch_source_t sPoll;
 static NSString *sLastSig;
+static void FailBuzz(void);
 
 static void StartPowerPoll(void) {
     if (sPoll) return;
@@ -234,12 +239,20 @@ static void StartPowerPoll(void) {
     dispatch_source_set_event_handler(sPoll, ^{
         NSDictionary *p = BatteryProps();
         UIDevice *d = UIDevice.currentDevice;
+        id ad = p[@"AdapterDetails"];
+        NSString *desc = [ad isKindOfClass:[NSDictionary class]] ? [((NSDictionary *)ad)[@"Description"] description] : nil;
+        if (!desc) desc = @"-";
+        BOOL ext = [p[@"ExternalConnected"] boolValue];
         NSString *sig = [NSString stringWithFormat:@"ui=%ld ext=%@ chg=%@ why=%@ adapter=%@",
-                         (long)d.batteryState, p[@"ExternalConnected"], p[@"IsCharging"], p[@"NotChargingReason"],
-                         p[@"AdapterDetails"] ? @"yes" : @"no"];
+                         (long)d.batteryState, p[@"ExternalConnected"], p[@"IsCharging"], p[@"NotChargingReason"], desc];
         if (![sig isEqualToString:sLastSig]) {
             sLastSig = sig;
             LogPower(@"CHANGE");
+            // Cable touches the port but no power comes in (seen right before every failed plug-in).
+            if ([desc isEqualToString:@"usb host"] && !ext) {
+                Log(@"WEAK LINK: usb host without power (cable touches but does not charge)");
+                FailBuzz();
+            }
         }
     });
     dispatch_resume(sPoll);
@@ -274,6 +287,18 @@ static void BuzzTwice(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ BuzzOnce(); });
 }
 
+static NSTimeInterval sLastFailBuzz;
+
+// Two quick buzzes = this plug-in failed, plug again. Debounced so a bounce plus a weak link
+// that arrive together give one warning, not two.
+static void FailBuzz(void) {
+    if (!BuzzEnabled()) return;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (now - sLastFailBuzz < 3.0) return;
+    sLastFailBuzz = now;
+    BuzzTwice();
+}
+
 static BOOL IsReallyCharging(void) {
     NSDictionary *p = BatteryProps();
     if (![p[@"ExternalConnected"] boolValue] || ![p[@"IsCharging"] boolValue]) return NO;
@@ -300,7 +325,7 @@ static void NoteUnplug(void) {
     NSTimeInterval dur = [NSDate date].timeIntervalSince1970 - sPlugTime;
     if (dur < 8.0) {
         Log(@"BOUNCE: link dropped %.1f s after plugging in (plug #%lu)", dur, (unsigned long)sPlugGen);
-        if (BuzzEnabled()) BuzzTwice();
+        FailBuzz();
     } else {
         Log(@"unplugged after %.0f s", dur);
     }
@@ -337,7 +362,7 @@ static void DiscoverClasses(void) {
 __attribute__((constructor)) static void nounsupported_init(void) {
     if (access("/var/mobile/nounsupported_off", F_OK) == 0) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        Log(@"v0.3.4 started");
+        Log(@"v0.3.5 started");
         PatchSBUIController();
         HookAlerts();
         HookLabels();
