@@ -1,4 +1,4 @@
-// NoUnsupported v0.3.3 - SpringBoard only. Author: Zidane Adam.
+// NoUnsupported v0.3.4 - SpringBoard only. Author: Zidane Adam.
 //
 // 1) Patches SBUIController so SpringBoard never reports an unsupported / charge-incapable
 //    charging accessory (same idea as the old SupportTheUnsupported).
@@ -11,6 +11,10 @@
 //    after the cable goes in, so a false start that drops again does not count). No vibration =
 //    unplug and plug again; no need to look at the status bar. Create the file
 //    /var/mobile/nounsupported_nobuzz to turn the vibration off.
+//
+// 5) v0.3.4: the charge check now waits 6 s and needs a stable link (v0.3.3 buzzed at 2.5 s and the
+//    link then dropped 2 s later). ONE buzz = stable charging. TWO quick buzzes = the cable dropped
+//    within 8 s of plugging in (a "bounce") -> plug again. Every bounce is written to the log.
 //
 // Honest limit: this tweak changes what SpringBoard thinks and shows. It cannot fix a dirty or worn
 // Lightning port, a cable whose plug does not seat well, or a charge-limiter that pauses charging.
@@ -252,27 +256,54 @@ static void WatchPower(NSString *reason) {
     }
 }
 
-#pragma mark - 4) Charge confirmation (vibrate once when charging is real)
+#pragma mark - 4) Charge confirmation (one buzz = stable, two buzzes = dropped)
 
-static NSTimeInterval sLastBuzz;
+static NSTimeInterval sPlugTime;
+static NSUInteger sPlugGen;
+
+static BOOL BuzzEnabled(void) {
+    return access("/var/mobile/nounsupported_nobuzz", F_OK) != 0;
+}
+
+static void BuzzOnce(void) {
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+}
+
+static void BuzzTwice(void) {
+    BuzzOnce();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ BuzzOnce(); });
+}
 
 static BOOL IsReallyCharging(void) {
     NSDictionary *p = BatteryProps();
-    return [p[@"ExternalConnected"] boolValue] && [p[@"IsCharging"] boolValue];
+    if (![p[@"ExternalConnected"] boolValue] || ![p[@"IsCharging"] boolValue]) return NO;
+    id cd = p[@"ChargerData"];
+    if ([cd isKindOfClass:[NSDictionary class]]) {
+        id why = ((NSDictionary *)cd)[@"NotChargingReason"];
+        if (why && [why integerValue] != 0) return NO;
+    }
+    return YES;
 }
 
-// The first reading after plugging in is often a false start (the log showed "charging" for
-// 2 seconds, then the link dropped). So wait a moment, read again, and only then vibrate.
-static void ConfirmCharging(void) {
-    if (access("/var/mobile/nounsupported_nobuzz", F_OK) == 0) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+// Plugging in often gives a false start: "usb charger" for 2-4 s, then the port falls back to
+// "usb host" and the link is gone. So wait 6 s and only buzz if THIS plug-in is still connected.
+static void ConfirmCharging(NSUInteger gen) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gen != sPlugGen) { Log(@"confirm: plug #%lu superseded", (unsigned long)gen); return; }
         BOOL ok = IsReallyCharging();
-        Log(@"confirm: really charging = %d", ok);
-        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-        if (!ok || now - sLastBuzz < 5.0) return;
-        sLastBuzz = now;
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+        Log(@"confirm: plug #%lu stable charging = %d", (unsigned long)gen, ok);
+        if (ok && BuzzEnabled()) BuzzOnce();
     });
+}
+
+static void NoteUnplug(void) {
+    NSTimeInterval dur = [NSDate date].timeIntervalSince1970 - sPlugTime;
+    if (dur < 8.0) {
+        Log(@"BOUNCE: link dropped %.1f s after plugging in (plug #%lu)", dur, (unsigned long)sPlugGen);
+        if (BuzzEnabled()) BuzzTwice();
+    } else {
+        Log(@"unplugged after %.0f s", dur);
+    }
 }
 
 #pragma mark - Discovery (so the next version can target the exact classes)
@@ -306,7 +337,7 @@ static void DiscoverClasses(void) {
 __attribute__((constructor)) static void nounsupported_init(void) {
     if (access("/var/mobile/nounsupported_off", F_OK) == 0) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        Log(@"v0.3.3 started");
+        Log(@"v0.3.4 started");
         PatchSBUIController();
         HookAlerts();
         HookLabels();
@@ -331,9 +362,14 @@ __attribute__((constructor)) static void nounsupported_init(void) {
             BOOL plugged = (s == UIDeviceBatteryStateCharging || s == UIDeviceBatteryStateFull);
             Log(@"battery state -> %ld", (long)s);
             if (plugged != sWasPlugged) WatchPower(plugged ? @"PLUGGED" : @"UNPLUGGED");
-            if (plugged && !sWasPlugged) ConfirmCharging();
+            if (plugged && !sWasPlugged) {
+                sPlugTime = [NSDate date].timeIntervalSince1970;
+                ConfirmCharging(++sPlugGen);
+            } else if (!plugged && sWasPlugged) {
+                NoteUnplug();
+            }
             sWasPlugged = plugged;
         }];
-        DiscoverClasses();
+        if (access("/var/mobile/nounsupported_discover", F_OK) == 0) DiscoverClasses();
     });
 }
