@@ -1,8 +1,8 @@
 Package: com.nounsupported.tweak
 Name: NoUnsupported
-Version: 0.3.2
+Version: 0.3.3
 Architecture: iphoneos-arm64
-Description: Fixes "unsupported" charging cable handling in SpringBoard and hides the accessory / unlock prompts, with a power diagnostics log
+Description: Fixes "unsupported" charging cable handling in SpringBoard and hides the accessory / unlock prompts, with a power diagnostics log and a vibration that confirms real charging
 Maintainer: Zidane Adam
 Author: Zidane Adam
 Section: Tweaks

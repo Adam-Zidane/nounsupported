@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = NoUnsupported
 NoUnsupported_FILES = Tweak.m
-NoUnsupported_FRAMEWORKS = UIKit
+NoUnsupported_FRAMEWORKS = UIKit AudioToolbox
 NoUnsupported_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function
 
 include $(THEOS_MAKE_PATH)/tweak.mk
