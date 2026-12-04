@@ -1,17 +1,54 @@
-// NoUnsupported v0.2 - SpringBoard only.
-// 1) Same idea as "SupportTheUnsupported": make SBUIController never report an unsupported /
-//    charge-incapable charging accessory.
-// 2) Also closes the "This accessory may not be supported" alert if it still shows up.
+// NoUnsupported v0.3.0 - SpringBoard only. Author: Zidane Adam.
+//
+// 1) Patches SBUIController so SpringBoard never reports an unsupported / charge-incapable
+//    charging accessory (same idea as the old SupportTheUnsupported).
+// 2) Hides the accessory prompts: alerts AND lock screen labels such as
+//    "Unlock iPhone to use accessories" / "This accessory may not be supported".
+// 3) Writes a power diagnostics log to /var/mobile/nounsupported.log (read from the
+//    AppleSmartBattery registry entry) so we can see WHY a cable is not charging.
+//
+// Honest limit: this tweak changes what SpringBoard thinks and shows. It cannot fix a dirty or worn
+// Lightning port, a cable whose plug does not seat well, or a charge-limiter that pauses charging.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <mach/mach.h>
+#include <dlfcn.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#pragma mark - Logging
+
+static NSString *const kLogPath = @"/var/mobile/nounsupported.log";
+
+static void Log(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[NoUnsupported] %@", s);
+
+    struct stat st;
+    if (stat(kLogPath.UTF8String, &st) == 0 && st.st_size > 256 * 1024) unlink(kLogPath.UTF8String);
+    static NSDateFormatter *df;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ df = [NSDateFormatter new]; df.dateFormat = @"yyyy-MM-dd HH:mm:ss"; });
+    FILE *f = fopen(kLogPath.UTF8String, "a");
+    if (f) {
+        fprintf(f, "%s  %s\n", [df stringFromDate:[NSDate date]].UTF8String, s.UTF8String);
+        fclose(f);
+    }
+}
+
+#pragma mark - 1) SBUIController patch
 
 static BOOL gPatched = NO;
 
-static void patchSBUIController(void) {
+static void PatchSBUIController(void) {
     if (gPatched) return;
     Class c = objc_getClass("SBUIController");
-    if (!c) { NSLog(@"[NoUnsupported] SBUIController not found"); return; }
+    if (!c) { Log(@"SBUIController not found"); return; }
     unsigned int n = 0;
     Method *list = class_copyMethodList(c, &n);
     int hooked = 0;
@@ -34,28 +71,77 @@ static void patchSBUIController(void) {
             method_setImplementation(m, imp_implementationWithBlock(^BOOL(id s) { return NO; }));
         }
         hooked++;
-        NSLog(@"[NoUnsupported] patched -[SBUIController %@]", name);
+        Log(@"patched -[SBUIController %@]", name);
     }
     free(list);
     gPatched = YES;
-    if (!hooked) NSLog(@"[NoUnsupported] no matching SBUIController selectors on this iOS");
+    if (!hooked) Log(@"no matching SBUIController selectors on this iOS");
 }
 
-static BOOL looksLikeAccessoryAlert(UIAlertController *a) {
-    NSString *t = [NSString stringWithFormat:@"%@ %@", a.title ?: @"", a.message ?: @""].lowercaseString;
-    if ([t containsString:@"accessory"] && ([t containsString:@"support"] || [t containsString:@"certif"])) return YES;
-    if ([t containsString:@"cable"] && [t containsString:@"certif"]) return YES;
+#pragma mark - 2) Hide accessory prompts
+
+static BOOL TextLooksAccessoryRelated(NSString *text) {
+    if (text.length == 0 || text.length > 160) return NO;
+    NSString *t = text.lowercaseString;
+    BOOL acc = [t containsString:@"accessor"];
+    if (acc && ([t containsString:@"support"] || [t containsString:@"certif"] ||
+                [t containsString:@"unlock"] || [t containsString:@"passcode"] ||
+                [t containsString:@"to use"])) return YES;
+    if ([t containsString:@"lightning"] && ([t containsString:@"support"] || [t containsString:@"certif"])) return YES;
     return NO;
 }
 
-static void hookAlerts(void) {
+static NSMutableSet<NSString *> *sSeen;
+static void LogOnce(NSString *kind, NSString *text) {
+    if (!sSeen) sSeen = [NSMutableSet set];
+    NSString *key = [kind stringByAppendingString:text];
+    if ([sSeen containsObject:key]) return;
+    [sSeen addObject:key];
+    Log(@"hid %@: %@", kind, text);
+}
+
+static void HideBannerForLabel(UILabel *label, NSString *text) {
+    LogOnce(@"label", text);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        label.hidden = YES;
+        UIView *v = label.superview;
+        for (int depth = 0; v && depth < 3; depth++, v = v.superview) {
+            if ([v isKindOfClass:[UIVisualEffectView class]] || v.layer.cornerRadius > 6.0) {
+                v.hidden = YES;
+                break;
+            }
+        }
+    });
+}
+
+static void HookLabels(void) {
+    Method m1 = class_getInstanceMethod([UILabel class], @selector(setText:));
+    if (m1) {
+        IMP orig = method_getImplementation(m1);
+        method_setImplementation(m1, imp_implementationWithBlock(^(UILabel *s, NSString *t) {
+            ((void (*)(id, SEL, NSString *))orig)(s, @selector(setText:), t);
+            if (TextLooksAccessoryRelated(t)) HideBannerForLabel(s, t);
+        }));
+    }
+    Method m2 = class_getInstanceMethod([UILabel class], @selector(setAttributedText:));
+    if (m2) {
+        IMP orig = method_getImplementation(m2);
+        method_setImplementation(m2, imp_implementationWithBlock(^(UILabel *s, NSAttributedString *t) {
+            ((void (*)(id, SEL, NSAttributedString *))orig)(s, @selector(setAttributedText:), t);
+            if (TextLooksAccessoryRelated(t.string)) HideBannerForLabel(s, t.string);
+        }));
+    }
+}
+
+static void HookAlerts(void) {
     Method m = class_getInstanceMethod([UIAlertController class], @selector(viewWillAppear:));
     if (!m) return;
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(UIAlertController *s, BOOL animated) {
         ((void (*)(id, SEL, BOOL))orig)(s, @selector(viewWillAppear:), animated);
-        if (!looksLikeAccessoryAlert(s)) return;
-        NSLog(@"[NoUnsupported] closing alert: %@ / %@", s.title, s.message);
+        NSString *joined = [NSString stringWithFormat:@"%@ | %@", s.title ?: @"", s.message ?: @""];
+        if (!TextLooksAccessoryRelated(joined)) return;
+        LogOnce(@"alert", joined);
         dispatch_async(dispatch_get_main_queue(), ^{
             @try {
                 UIAlertAction *act = s.actions.firstObject;
@@ -67,12 +153,111 @@ static void hookAlerts(void) {
     }));
 }
 
-__attribute__((constructor)) static void nounsupported_init(void) {
-    patchSBUIController();
-    hookAlerts();
-    if (!gPatched) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            patchSBUIController();
+#pragma mark - 3) Power diagnostics (AppleSmartBattery via IOKit, loaded at runtime)
+
+typedef CFMutableDictionaryRef (*IOServiceMatchingFn)(const char *);
+typedef mach_port_t (*IOGetMatchingServiceFn)(mach_port_t, CFDictionaryRef);
+typedef kern_return_t (*IOCreatePropsFn)(mach_port_t, CFMutableDictionaryRef *, CFAllocatorRef, uint32_t);
+typedef kern_return_t (*IOReleaseFn)(mach_port_t);
+
+static IOServiceMatchingFn pIOServiceMatching;
+static IOGetMatchingServiceFn pIOGetMatchingService;
+static IOCreatePropsFn pIOCreateProps;
+static IOReleaseFn pIORelease;
+
+static NSDictionary *BatteryProps(void) {
+    if (!pIOServiceMatching || !pIOGetMatchingService || !pIOCreateProps || !pIORelease) return nil;
+    mach_port_t svc = pIOGetMatchingService(MACH_PORT_NULL, pIOServiceMatching("AppleSmartBattery"));
+    if (!svc) return nil;
+    CFMutableDictionaryRef props = NULL;
+    NSDictionary *out = nil;
+    if (pIOCreateProps(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) out = CFBridgingRelease(props);
+    pIORelease(svc);
+    return out;
+}
+
+static void LogPower(NSString *tag) {
+    NSDictionary *p = BatteryProps();
+    if (!p) { Log(@"%@: AppleSmartBattery not readable", tag); return; }
+    NSArray *keys = @[@"ExternalConnected", @"IsCharging", @"FullyCharged", @"NotChargingReason",
+                      @"ExternalChargeCapable", @"CurrentCapacity", @"InstantAmperage", @"Amperage",
+                      @"Voltage", @"AdapterDetails", @"ChargerData"];
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@:", tag];
+    for (NSString *k in keys) {
+        id v = p[k];
+        if (!v) continue;
+        NSString *d = [[[v description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+        if (d.length > 220) d = [d substringToIndex:220];
+        [s appendFormat:@" %@=%@", k, d];
+    }
+    Log(@"%@", s);
+}
+
+static BOOL sWasPlugged;
+
+static void WatchPower(NSString *reason) {
+    LogPower([NSString stringWithFormat:@"%@ [t+0s]", reason]);
+    for (NSNumber *delay in @[@2, @5, @10, @20]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay.doubleValue * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            LogPower([NSString stringWithFormat:@"%@ [t+%@s]", reason, delay]);
         });
     }
+}
+
+#pragma mark - Discovery (so the next version can target the exact classes)
+
+static void DiscoverClasses(void) {
+    unsigned int n = 0;
+    Class *list = objc_copyClassList(&n);
+    int shown = 0;
+    for (unsigned int i = 0; i < n && shown < 25; i++) {
+        NSString *name = @(class_getName(list[i]));
+        if (!([name hasPrefix:@"SB"] || [name hasPrefix:@"CS"] || [name hasPrefix:@"SpringBoard"])) continue;
+        NSString *lower = name.lowercaseString;
+        if (![lower containsString:@"accessor"] && ![lower containsString:@"usbrestrict"] && ![lower containsString:@"restrictedmode"]) continue;
+        shown++;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(list[i], &mc);
+        NSMutableArray *names = [NSMutableArray array];
+        for (unsigned int j = 0; j < mc && names.count < 10; j++) {
+            NSString *sel = NSStringFromSelector(method_getName(ms[j]));
+            NSString *sl = sel.lowercaseString;
+            if ([sl containsString:@"unsupported"] || [sl containsString:@"restrict"] || [sl containsString:@"accessor"] || [sl containsString:@"unlock"]) [names addObject:sel];
+        }
+        free(ms);
+        Log(@"class %@ methods: %@", name, [names componentsJoinedByString:@", "]);
+    }
+    free(list);
+}
+
+#pragma mark - Entry
+
+__attribute__((constructor)) static void nounsupported_init(void) {
+    if (access("/var/mobile/nounsupported_off", F_OK) == 0) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        Log(@"v0.3.0 started");
+        PatchSBUIController();
+        HookAlerts();
+        HookLabels();
+
+        void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (io) {
+            pIOServiceMatching = (IOServiceMatchingFn)dlsym(io, "IOServiceMatching");
+            pIOGetMatchingService = (IOGetMatchingServiceFn)dlsym(io, "IOServiceGetMatchingService");
+            pIOCreateProps = (IOCreatePropsFn)dlsym(io, "IORegistryEntryCreateCFProperties");
+            pIORelease = (IOReleaseFn)dlsym(io, "IOObjectRelease");
+        }
+
+        UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+        UIDeviceBatteryState st = UIDevice.currentDevice.batteryState;
+        sWasPlugged = (st == UIDeviceBatteryStateCharging || st == UIDeviceBatteryStateFull);
+        LogPower(@"startup");
+        [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceBatteryStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            UIDeviceBatteryState s = UIDevice.currentDevice.batteryState;
+            BOOL plugged = (s == UIDeviceBatteryStateCharging || s == UIDeviceBatteryStateFull);
+            if (plugged != sWasPlugged) WatchPower(plugged ? @"PLUGGED" : @"UNPLUGGED");
+            sWasPlugged = plugged;
+        }];
+        DiscoverClasses();
+    });
 }
